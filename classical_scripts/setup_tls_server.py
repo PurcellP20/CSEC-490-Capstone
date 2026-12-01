@@ -7,6 +7,7 @@ the PKI VM is done by orchestrate.py on the client machine.
   sudo ./setup_tls_server.py csr [out-dir]         create key, CSR and extension file
                                                    (optionally copy CSR + ext to out-dir)
   sudo ./setup_tls_server.py install-certs <dir>   install the signed certs from <dir>
+  sudo ./setup_tls_server.py test-server           TLS 1.3 listener (X25519), the classical baseline
 """
 import os
 import shutil
@@ -20,6 +21,12 @@ TLS_CN = os.environ.get("TLS_CN", "tls")
 TLS_DNS = os.environ.get("TLS_DNS", "tls")
 # Address clients use to reach this TLS VM (SAN).
 TLS_IP = os.environ.get("TLS_IP", "192.168.205.100")
+CLASSICAL_GROUP = os.environ.get("CLASSICAL_GROUP", "X25519")
+TEST_PORT = os.environ.get("TEST_PORT", "4423")
+# The test server uses the same OpenSSL build as the hybrid / pq servers when it is installed,
+# so that benchmark differences are not caused by different OpenSSL versions.
+TEST_OPENSSL = os.environ.get("TEST_OPENSSL") or (
+    "/usr/local/bin/openssl35" if os.access("/usr/local/bin/openssl35", os.X_OK) else OPENSSL)
 
 PRIVATE_DIR = TLS_DIR / "private"
 CERT_DIR = TLS_DIR / "certs"
@@ -29,6 +36,7 @@ SERVER_EXT = CERT_DIR / "server-ext.cnf"
 SERVER_CERT = CERT_DIR / "server.crt"
 FULLCHAIN = CERT_DIR / "server-fullchain.crt"
 ROOT_CERT = CERT_DIR / "root-ca.crt"
+INT_CERT = CERT_DIR / "intermediate-ca.crt"
 
 SIGNED_FILES = ("server.crt", "server-fullchain.crt", "intermediate-ca.crt", "root-ca.crt")
 
@@ -133,11 +141,30 @@ Use the fullchain as the server certificate (leaf + intermediate) and the
 private key as the server key. Install root-ca.crt in the client trust store.""")
 
 
+# --- test-server ------------------------------------------------------------
+def test_server():
+    for f in (SERVER_KEY, SERVER_CERT, INT_CERT):
+        if not f.is_file():
+            die(f"Missing {f}. Run setup first: sudo {sys.argv[0]} csr")
+    print(f"Starting TLS 1.3 test listener on port {TEST_PORT} using {TEST_OPENSSL}.")
+    print(f"Key exchange group: {CLASSICAL_GROUP}")
+    print("Press Ctrl+C to stop.", flush=True)
+    os.execvp(TEST_OPENSSL, [TEST_OPENSSL, "s_server",
+                             "-accept", TEST_PORT,
+                             "-tls1_3",
+                             "-groups", CLASSICAL_GROUP,
+                             "-cert", str(SERVER_CERT),
+                             "-cert_chain", str(INT_CERT),
+                             "-key", str(SERVER_KEY),
+                             "-www"])
+
+
 # --- main -------------------------------------------------------------------
 def usage(stream=sys.stdout):
     print(f"""Usage:
   sudo {sys.argv[0]} csr [out-dir]
-  sudo {sys.argv[0]} install-certs <dir>""", file=stream)
+  sudo {sys.argv[0]} install-certs <dir>
+  sudo {sys.argv[0]} test-server""", file=stream)
 
 
 def main(args):
@@ -148,6 +175,8 @@ def main(args):
         make_csr(*args[1:])
     elif mode == "install-certs" and len(args) == 2:
         install_certs(args[1])
+    elif mode == "test-server":
+        test_server()
     elif mode in ("-h", "--help", "help"):
         usage()
     else:

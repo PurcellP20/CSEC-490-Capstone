@@ -7,13 +7,19 @@
   python orchestrate.py install-openssl-local      same, on this machine (needed by "benchmark")
   python orchestrate.py deploy -v pq               copy the scripts to both VMs
   python orchestrate.py run -v pq                  deploy + full CA / TLS setup
-  python orchestrate.py start-server -v pq         start the TLS test listener (hybrid, pq)
+  python orchestrate.py start-server -v pq         start the TLS test listener
   python orchestrate.py stop-server -v pq
   python orchestrate.py teardown -v pq             stop the server and delete the CA / TLS / staging
                                                    dirs on both VMs, so "run" starts fresh
   python orchestrate.py collect -v pq              record certificate / key sizes and metadata
-  python orchestrate.py benchmark -v pq -n 50      run N TLS handshakes from this machine against the
-                                                   running test server and record them
+  python orchestrate.py benchmark -n 50            run N TLS handshakes per variant from this machine
+                                                   against the running test servers and record them
+  python orchestrate.py benchmark --profile all    same, unshaped and then under each network profile
+  python orchestrate.py netem-apply --profile lte  shape the test traffic by hand
+  python orchestrate.py netem-status               show the shaping on this machine and the TLS VM
+  python orchestrate.py netem-clear                remove it
+  python orchestrate.py scan                      connect to the public sites in sites.tsv and record
+                                                   PQ key exchange / PQ certificate use (needs no VMs)
 
 "run" also records per-step timings. All measurements are appended to TSV files in results/.
 
@@ -32,6 +38,8 @@ written over SSH to the other):
   TLS VM:  setup_tls_server_*.py install-certs
 """
 import argparse
+import base64
+import csv
 import os
 import re
 import shlex
@@ -39,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -51,7 +60,7 @@ VARIANTS = {
     # locations). Classical lists the CA subdirs, not /etc/pki itself, because /etc/pki
     # can also hold the system trust store.
     "classical": {"dir": "classical_scripts", "ca": "setup_pki.py",
-                  "tls": "setup_tls_server.py", "port": None, "group": None,
+                  "tls": "setup_tls_server.py", "port": 4423, "group": "X25519",
                   "pki_dirs": ["/etc/pki/root-ca", "/etc/pki/intermediate-ca"],
                   "tls_dirs": ["/etc/pki/tls"]},
     "hybrid": {"dir": "hybrid_scripts", "ca": "setup_pki_hybrid.py",
@@ -76,7 +85,13 @@ TSV_COLUMNS = {
     "artifacts": ["run_id", "timestamp", "variant", "host", "file", "bytes",
                   "signature_algorithm", "public_key_algorithm", "not_before", "not_after"],
     "handshakes": ["run_id", "timestamp", "variant", "iteration", "group", "tls_version",
-                   "cipher", "signature_type", "verified", "latency_ms", "ok"],
+                   "cipher", "signature_type", "verified", "latency_ms", "ok",
+                   "bytes_read", "bytes_written", "profile"],
+    "scan": ["run_id", "timestamp", "category", "host", "ip", "ok", "tls_version", "cipher",
+             "group", "pq_key_exchange", "cert_public_key", "cert_signature_algorithm",
+             "pq_cert_key", "pq_cert_signature", "handshake_signature_type",
+             "chain_signature_algorithms", "issuer", "verified", "error",
+             "cert_count", "cert_bytes", "chain_bytes"],
 }
 
 CSR_FILES = ["server.csr", "server-ext.cnf"]
@@ -157,12 +172,32 @@ def ssh_sudo(host, command):
 
 
 # --- results ----------------------------------------------------------------
+def upgrade_table(path, columns):
+    """Rewrite a results file made with fewer columns; old rows get blanks in the new ones."""
+    with open(path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+        if reader.fieldnames == columns:
+            return
+        unknown = set(reader.fieldnames) - set(columns)
+        if unknown:
+            raise SystemExit(f"{path} has unexpected columns {sorted(unknown)}; move it aside")
+        rows = list(reader)
+    new = path.with_suffix(".tmp")
+    with open(new, "w", encoding="utf-8", newline="") as f:
+        f.write("\t".join(columns) + "\n")
+        for row in rows:
+            f.write("\t".join(row.get(c) or "" for c in columns) + "\n")
+    new.replace(path)
+
+
 def record(table, **fields):
     """Append one row to results/<table>.tsv (writes the header for a new file)."""
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     path = RESULTS_DIR / f"{table}.tsv"
     row = {"run_id": RUN_ID, "timestamp": datetime.now().isoformat(timespec="seconds"), **fields}
     new = not path.exists() or path.stat().st_size == 0
+    if not new:
+        upgrade_table(path, TSV_COLUMNS[table])
     with open(path, "a", encoding="utf-8", newline="") as f:
         if new:
             f.write("\t".join(TSV_COLUMNS[table]) + "\n")
@@ -325,11 +360,10 @@ def remove_dirs(host, paths):
 def teardown_variant(pki, tls, variant):
     info = VARIANTS[variant]
     print(f"== [{variant}] tearing down {pki} and {tls}")
-    if info["port"]:
-        try:
-            stop_test_server(tls, variant)
-        except subprocess.CalledProcessError:
-            pass  # pkill exits 1 when nothing was running
+    try:
+        stop_test_server(tls, variant)
+    except subprocess.CalledProcessError:
+        pass  # pkill exits 1 when nothing was running
     remove_dirs(pki, info["pki_dirs"] + [stage_dir(variant)])
     remove_dirs(tls, info["tls_dirs"] + [stage_dir(variant)])
 
@@ -384,7 +418,7 @@ def require_pq_client():
     except (OSError, subprocess.CalledProcessError):
         raise SystemExit(f"Cannot run CLIENT_OPENSSL={CLIENT_OPENSSL!r}")
     if not re.match(r"OpenSSL\s3\.([5-9]|\d\d)\.", version):
-        raise SystemExit(f"benchmark needs OpenSSL 3.5+ on this machine (PQ groups); "
+        raise SystemExit(f"this command needs OpenSSL 3.5+ on this machine (PQ groups); "
                          f"{CLIENT_OPENSSL!r} reports: {version}\n"
                          "Set CLIENT_OPENSSL to a 3.5+ openssl binary.")
     print(f"== client: {version}")
@@ -393,35 +427,258 @@ def require_pq_client():
 def handshake_once(host, port, group, ca_file):
     """One TLS 1.3 handshake with s_client; returns (latency_ms, ok, info)."""
     cmd = [CLIENT_OPENSSL, "s_client", "-connect", f"{host}:{port}", "-tls1_3",
-           "-groups", group, "-CAfile", str(ca_file), "-verify_ip", host, "-brief"]
+           "-groups", group, "-CAfile", str(ca_file), "-verify_ip", host]
     start = time.perf_counter()
     result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                             timeout=30)
     ms = (time.perf_counter() - start) * 1000
-    text = result.stdout + result.stderr  # -brief prints to stderr
-    info = {}
-    for key, label in (("tls_version", "Protocol version"), ("cipher", "Ciphersuite"),
-                       ("signature_type", "Signature type"), ("verified", "Verification")):
-        m = re.search(rf"^{label}:\s*(.+)$", text, re.M)
-        info[key] = m.group(1).strip() if m else ""
-    ok = "CONNECTION ESTABLISHED" in text and info["verified"] == "OK"
+    info = parse_handshake(result.stdout + result.stderr)
+    ok = info["cipher"] not in ("", "(NONE)") and info["verified"] == "OK"
     return ms, ok, info
 
 
-def benchmark_variant(tls, variant, count):
-    info = VARIANTS[variant]
-    host = tls.split("@")[-1]
+def parse_handshake(text):
+    """Pick the benchmark columns out of s_client output."""
+    verify = first_match(r"Verify return code: (.+)$", text)
+    traffic = re.search(r"SSL handshake has read (\d+) bytes and written (\d+) bytes", text)
+    return {"tls_version": first_match(r"^New, (\S+), Cipher is", text),
+            "cipher": first_match(r"^New, \S+, Cipher is (\S+)", text),
+            "signature_type": first_match(r"^Peer signature type: (.+)$", text),
+            "verified": "OK" if verify.startswith("0 ") else verify,
+            "bytes_read": traffic.group(1) if traffic else "",
+            "bytes_written": traffic.group(2) if traffic else ""}
+
+
+def fetch_ca(tls, variant):
     ca_file = RESULTS_DIR / "ca" / f"{variant}-root-ca.crt"
     ca_file.parent.mkdir(parents=True, exist_ok=True)
     ca_file.write_bytes(read_file(tls, f"{stage_dir(variant)}/root-ca.crt"))
-    print(f"== [{variant}] {count} handshakes to {host}:{info['port']} ({info['group']})")
-    handshake_once(host, info["port"], info["group"], ca_file)  # warm-up, not recorded
+    return ca_file
+
+
+def benchmark_round(host, variants, ca_files, count, profile):
+    """Take turns between variants, so that a slow spell on a VM or the network is shared
+    by all of them. The starting variant rotates each round."""
+    failures = dict.fromkeys(variants, 0)
     for i in range(1, count + 1):
-        ms, ok, res = handshake_once(host, info["port"], info["group"], ca_file)
-        record("handshakes", variant=variant, iteration=i, group=info["group"],
-               latency_ms=f"{ms:.1f}", ok=int(ok), **res)
-        if not ok:
-            print(f"  handshake {i} failed (is the test server running? try start-server)")
+        shift = (i - 1) % len(variants)
+        for v in variants[shift:] + variants[:shift]:
+            info = VARIANTS[v]
+            try:
+                ms, ok, res = handshake_once(host, info["port"], info["group"], ca_files[v])
+                latency = f"{ms:.1f}"
+            except subprocess.TimeoutExpired:
+                latency, ok, res = "", False, {}
+            record("handshakes", variant=v, iteration=i, group=info["group"],
+                   latency_ms=latency, ok=int(ok), profile=profile, **res)
+            failures[v] += not ok
+        if i % 25 == 0 or i == count:
+            print(f"  {i}/{count} rounds, failures: "
+                  + ", ".join(f"{v} {n}" for v, n in failures.items()))
+
+
+# --- public site scan -------------------------------------------------------
+SITES_FILE = REPO / "sites.tsv"
+# Roots used to verify public sites (openssl35 is built without any of its own).
+CA_BUNDLE = os.environ.get("CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
+# What current browsers offer: X25519MLKEM768 first, then classical groups. "*" sends a
+# key share for that group in the first message.
+BROWSER_GROUPS = "*X25519MLKEM768:*X25519:secp256r1:secp384r1"
+PQ_ALGORITHM = re.compile(r"ML-?KEM|ML-?DSA|SLH-?DSA|Falcon|FN-?DSA|Kyber|Dilithium|SPHINCS", re.I)
+
+
+def first_match(pattern, text):
+    m = re.search(pattern, text, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def yes_no(value):
+    """yes / no for a PQ column; blank when there is nothing to judge."""
+    return ("yes" if PQ_ALGORITHM.search(value) else "no") if value else ""
+
+
+def read_sites(path):
+    """(category, host) pairs from a "category<TAB>host" file; "#" starts a comment."""
+    sites = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        fields = line.split("#")[0].split()
+        if not fields:
+            continue
+        if len(fields) != 2:
+            raise SystemExit(f"{path}: expected 'category host', got {line!r}")
+        sites.append(tuple(fields))
+    return sites
+
+
+def der_sizes(text):
+    """DER size in bytes of each certificate the server sent, in the order sent."""
+    pems = re.findall(r"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", text, re.S)
+    return [len(base64.b64decode("".join(pem.split()))) for pem in pems]
+
+
+def parse_s_client(text):
+    """Pick the scan columns out of "s_client -showcerts" output."""
+    cipher = first_match(r"^New, \S+, Cipher is (\S+)", text)
+    if cipher in ("", "(NONE)"):
+        error = first_match(r"^(.*(?:error|errno|alert).*)$", text) or "no TLS handshake"
+        return {"ok": 0, "error": re.sub(r"^[0-9A-F]+:error:[0-9A-F]+:", "", error)}
+    # TLS 1.3 hybrid/PQ groups are reported as "Negotiated TLS1.3 group"; classical
+    # exchanges (and TLS 1.2) as "Peer/Server Temp Key". Neither means RSA key transport.
+    group = (first_match(r"^Negotiated TLS1\.3 group: (.+)$", text)
+             or first_match(r"^(?:Peer|Server) Temp Key: (.+?)(?:, \d+ bits)?$", text)
+             or "none")
+    # Chain entry 0 is the site's own certificate.
+    chain = re.findall(r"^\s+a:PKEY: (.+?); sigalg: (\S+)", text, re.M)
+    key, sigalg = chain[0] if chain else ("", "")
+    verify = first_match(r"^\s*Verify return code: (.+)$", text)
+    # -showcerts prints the chain, then repeats the leaf under "Server certificate".
+    sizes = der_sizes(text.split("\nServer certificate\n")[0])
+    return {"cert_count": len(sizes), "cert_bytes": ",".join(map(str, sizes)),
+            "chain_bytes": sum(sizes), "ok": 1, "cipher": cipher,
+            "tls_version": first_match(r"^New, (\S+), Cipher is", text),
+            "group": group, "pq_key_exchange": yes_no(group),
+            "cert_public_key": key, "cert_signature_algorithm": sigalg,
+            "pq_cert_key": yes_no(key), "pq_cert_signature": yes_no(sigalg),
+            "handshake_signature_type": first_match(r"^Peer signature type: (.+)$", text),
+            "chain_signature_algorithms": ",".join(s for _, s in chain),
+            "issuer": first_match(r"^issuer=(.+)$", text),
+            "verified": "OK" if verify.startswith("0 ") else verify}
+
+
+def scan_site(host, port=443, attempts=2):
+    """One handshake with a public site (retried once if it fails)."""
+    # The signature algorithms are left at the OpenSSL 3.5 default, which includes ML-DSA,
+    # so a site that has a PQ certificate is able to present it.
+    cmd = [CLIENT_OPENSSL, "s_client", "-connect", f"{host}:{port}", "-servername", host,
+           "-verify_hostname", host, "-CAfile", CA_BUNDLE, "-groups", BROWSER_GROUPS,
+           "-alpn", "h2,http/1.1", "-showcerts"]
+    for _ in range(attempts):
+        try:
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, errors="replace", timeout=20)
+            text = result.stdout + result.stderr
+            row = parse_s_client(text)
+            row["ip"] = first_match(r"^Connecting to (\S+)", text)
+        except subprocess.TimeoutExpired:
+            row = {"ok": 0, "error": "timed out"}
+        if row["ok"]:
+            break
+    return row
+
+
+def cmd_scan(sites_file):
+    require_pq_client()
+    if not os.path.isfile(CA_BUNDLE):
+        raise SystemExit(f"CA bundle {CA_BUNDLE!r} not found; set CA_BUNDLE")
+    sites = read_sites(sites_file)
+    print(f"== scanning {len(sites)} sites")
+    totals = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = pool.map(lambda site: scan_site(site[1]), sites)
+        for (category, host), row in zip(sites, rows):
+            record("scan", category=category, host=host, **row)
+            t = totals.setdefault(category, {"sites": 0, "ok": 0, "kex": 0, "cert": 0})
+            t["sites"] += 1
+            t["ok"] += row["ok"]
+            t["kex"] += row.get("pq_key_exchange") == "yes"
+            t["cert"] += row.get("pq_cert_signature") == "yes"
+            if row["ok"]:
+                note = "" if row["verified"] == "OK" else f"  (verify: {row['verified']})"
+                print(f"  {host:32} {row['tls_version']}  {row['group']:18} "
+                      f"{row['cert_signature_algorithm']}{note}")
+            else:
+                print(f"  {host:32} FAILED: {row['error']}")
+    print(f"\n{'category':10} {'sites':>5} {'connected':>9} {'PQ kex':>6} {'PQ cert':>7}")
+    for category, t in totals.items():
+        print(f"{category:10} {t['sites']:>5} {t['ok']:>9} {t['kex']:>6} {t['cert']:>7}")
+    print(f"\nrecorded in {RESULTS_DIR / 'scan.tsv'}")
+
+
+# --- network emulation ------------------------------------------------------
+NETEM_SCRIPT = REPO / "netem" / "pq-netem.sh"
+PROFILES_FILE = REPO / "profiles.tsv"
+NETEM_STATE = Path("/run/pq-netem.state")  # written by NETEM_SCRIPT while shaping is active
+
+
+def read_profiles(path=PROFILES_FILE):
+    """{name: settings} from "name down_kbit up_kbit rtt_ms loss_pct" lines."""
+    profiles = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        fields = line.split("#")[0].split()
+        if not fields:
+            continue
+        try:
+            name, down, up, rtt, loss = fields
+            profiles[name] = {"down": int(down), "up": int(up), "rtt": float(rtt),
+                              "loss": float(loss)}
+        except ValueError:
+            raise SystemExit(f"{path}: bad profile line {line!r}")
+        if name in ("none", "all"):
+            raise SystemExit(f"{path}: {name!r} is a reserved profile name")
+    return profiles
+
+
+def local_address(remote):
+    """The address this machine uses to reach "remote" (what the TLS VM sees)."""
+    out = subprocess.run(["ip", "-o", "route", "get", remote], check=True,
+                         capture_output=True, text=True).stdout
+    return re.search(r"\bsrc (\S+)", out).group(1)
+
+
+def netem_remote(tls, *args):
+    staged = f"{STAGE_DIR}/pq-netem.sh"
+    ssh(tls, f"mkdir -p {q(STAGE_DIR)}")
+    write_file(tls, staged, NETEM_SCRIPT.read_bytes())
+    ssh_sudo(tls, " ".join(["sh", q(staged), *map(q, args)]))
+
+
+def netem_local(*args):
+    subprocess.run(["sudo", "sh", str(NETEM_SCRIPT), *args], check=True)
+
+
+def netem_apply(tls, name, profile, timeout):
+    """Shape both directions of the test traffic: certificates leave from the TLS VM."""
+    host = tls.split("@")[-1]
+    ports = [str(v["port"]) for v in VARIANTS.values()]
+    delay, loss = f"{profile['rtt'] / 2:g}", f"{profile['loss']:g}"
+    print(f"== applying profile {name} on the TLS VM and this machine")
+    netem_remote(tls, "apply", name, local_address(host), "server", str(profile["down"]),
+                 delay, loss, str(timeout), *ports)
+    netem_local("apply", name, host, "client", str(profile["up"]), delay, loss,
+                str(timeout), *ports)
+
+
+def netem_clear(tls):
+    """Clear both ends; a failure on one does not stop the other."""
+    print("== clearing network shaping")
+    failed = []
+    for label, clear in (("this machine", lambda: netem_local("clear")),
+                         ("TLS VM", lambda: netem_remote(tls, "clear"))):
+        try:
+            clear()
+        except subprocess.CalledProcessError:
+            failed.append(label)
+    if failed:
+        print(f"WARNING: could not clear shaping on {', '.join(failed)}; run netem-clear "
+              "(it also clears itself when its timer expires)", file=sys.stderr)
+
+
+def cmd_netem_apply(pki, tls, variants, count=None, profile=None):
+    profiles = read_profiles()
+    if profile not in profiles:
+        raise SystemExit(f"netem-apply needs --profile, one of: {', '.join(profiles)}")
+    netem_apply(tls, profile, profiles[profile], 3600)
+
+
+def cmd_netem_status(pki, tls, variants, count=None):
+    print("== this machine")
+    netem_local("status")
+    print("== TLS VM")
+    netem_remote(tls, "status")
+
+
+def cmd_netem_clear(pki, tls, variants, count=None):
+    netem_clear(tls)
 
 
 # --- commands ---------------------------------------------------------------
@@ -481,10 +738,41 @@ def cmd_collect(pki, tls, variants, count=None):
         collect_artifacts(tls, v, VARIANTS[v]["tls_dirs"])
 
 
-def cmd_benchmark(pki, tls, variants, count=50):
+def cmd_benchmark(pki, tls, variants, count=50, profile="none"):
     require_pq_client()
-    for v in variants:
-        benchmark_variant(tls, v, count)
+    profiles = read_profiles()
+    if profile == "all":
+        names = ["none", *profiles]
+    elif profile == "none" or profile in profiles:
+        names = [profile]
+    else:
+        raise SystemExit(f"unknown profile {profile!r}; use none, all or: {', '.join(profiles)}")
+    # Otherwise results would be labelled with the wrong profile.
+    if NETEM_STATE.exists():
+        raise SystemExit("shaping is already active on this machine; run netem-clear first")
+
+    host = tls.split("@")[-1]
+    ca_files = {v: fetch_ca(tls, v) for v in variants}
+    print("== checking that each test server answers")
+    for v in variants:  # also a warm-up; not recorded
+        if not handshake_once(host, VARIANTS[v]["port"], VARIANTS[v]["group"], ca_files[v])[1]:
+            raise SystemExit(f"[{v}] handshake failed; is the test server running? try start-server")
+
+    shaped = False
+    try:
+        for name in names:
+            if name != "none":
+                shaped = True
+                # Long enough for a slow profile; each profile restarts the timer.
+                netem_apply(tls, name, profiles[name], max(900, count * len(variants) * 10))
+            print(f"== profile {name}: {count} handshakes each of {', '.join(variants)}")
+            benchmark_round(host, variants, ca_files, count, name)
+            if name != "none" and not NETEM_STATE.exists():
+                raise SystemExit(f"shaping expired during profile {name}; "
+                                 "discard those rows and use a smaller -n")
+    finally:
+        if shaped:
+            netem_clear(tls)
 
 
 def cmd_start_server(pki, tls, variants, count=None):
@@ -515,31 +803,43 @@ COMMANDS = {
     "run": cmd_run,
     "start-server": cmd_start_server,
     "stop-server": cmd_stop_server,
+    "netem-apply": cmd_netem_apply,
+    "netem-status": cmd_netem_status,
+    "netem-clear": cmd_netem_clear,
 }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=COMMANDS)
+    parser.add_argument("command", choices=[*COMMANDS, "scan"])
     parser.add_argument("-v", "--variant", choices=[*VARIANTS, "all"], default="all")
     parser.add_argument("-n", "--count", type=int, default=50,
                         help="handshakes per variant for benchmark (default: 50)")
+    parser.add_argument("--profile",
+                        help="network profile from profiles.tsv; benchmark also takes "
+                             "none (default) or all")
+    parser.add_argument("--sites", default=SITES_FILE,
+                        help="site list for scan (default: sites.tsv)")
     parser.add_argument("--user", default="owen", help="SSH user on both VMs")
     parser.add_argument("--pki-host", default="192.168.193.147")
     parser.add_argument("--tls-host", default="192.168.205.100")
     args = parser.parse_args()
+    if args.command == "scan":  # local only: no VMs or variants involved
+        cmd_scan(args.sites)
+        return 0
 
     variants = list(VARIANTS) if args.variant == "all" else [args.variant]
-    if args.command in ("start-server", "stop-server", "benchmark"):
-        variants = [v for v in variants if VARIANTS[v]["port"]]
-        if not variants:
-            parser.error("the classical variant has no test server")
 
     pki = f"{args.user}@{args.pki_host}"
     tls = f"{args.user}@{args.tls_host}"
     try:
-        COMMANDS[args.command](pki, tls, variants, args.count)
+        extra = {}
+        if args.command in ("benchmark", "netem-apply"):
+            extra["profile"] = args.profile or ("none" if args.command == "benchmark" else None)
+        elif args.profile:
+            parser.error(f"{args.command} does not take --profile")
+        COMMANDS[args.command](pki, tls, variants, args.count, **extra)
     except subprocess.CalledProcessError as e:
         print(f"\nFAILED (exit {e.returncode}): {' '.join(e.cmd)}", file=sys.stderr)
         return 1

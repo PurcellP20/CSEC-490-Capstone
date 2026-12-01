@@ -1,0 +1,8 @@
+# Network profiles for "benchmark --profile". PLACEHOLDER values: replace with cited figures.
+# down = server to client, up = client to server. rtt_ms is split between the two directions.
+# loss_pct is applied to each direction.
+# name       down_kbit  up_kbit  rtt_ms  loss_pct
+broadband    100000     20000    20      0.1
+lte          20000      10000    60      0.5
+satellite    25000      3000     600     1
+tactical     128        128      250     3
