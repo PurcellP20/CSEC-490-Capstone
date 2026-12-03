@@ -1,0 +1,6 @@
+category,sites,connected,tls13,pq_key_exchange,pq_key_exchange_pct,pq_cert_signature,pq_cert_key,cert_verified_ok,median_chain_bytes
+banking,33,33,31,31,93.9,0,0,33,4000.0
+federal,34,34,33,33,97.1,0,0,34,3642.0
+rit,10,10,9,9,90.0,0,0,10,4229.0
+tech,33,33,33,29,87.9,0,0,33,3300.0
+ALL,110,110,106,102,92.7,0,0,110,3730.0

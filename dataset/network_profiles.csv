@@ -1,0 +1,6 @@
+profile,down_mbps,up_mbps,rtt_ms,loss_pct,basis,evidence_quality
+none,,,,,No shaping: the VM-to-client link as it is (local virtual network),n/a
+broadband,316.0,68.0,18.0,0.1,Ookla US fixed median Q1 2026 (down/up); FCC MBA 13th report cable latency 13-22 ms,down/up/rtt sourced; loss assumed
+lte,37.0,7.0,36.0,0.5,"T-Mobile published 4G typical ranges, midpoints (carrier ranges, not measured medians)",down/up/rtt weakly sourced; loss assumed
+satellite,48.5,2.8,684.0,1.0,Ookla Q1 2025 GEO medians (HughesNet/Viasat averaged); not Starlink,down/up/rtt sourced; loss assumed
+tactical,0.08,0.08,400.0,3.0,"One AN/ARC-210 test scenario in a patent (nominal, not a standard)",rate/rtt weakly sourced; loss assumed

@@ -1,0 +1,19 @@
+variant,file,bytes,signature_algorithm,valid_from,valid_to
+classical,intermediate-ca.crt,1838,sha256WithRSAEncryption,Dec  1 18:27:37 2026 GMT,Nov 30 18:27:37 2031 GMT
+classical,root-ca.crt,1801,sha512WithRSAEncryption,Dec  1 18:27:34 2026 GMT,Sep 27 18:27:34 2027 GMT
+classical,server-fullchain.crt,3721,,,
+classical,server.crt,1883,sha256WithRSAEncryption,Dec  3 16:41:13 2026 GMT,Jan  4 16:41:13 2028 GMT
+classical,server.csr,1578,,,
+classical,server.key,3272,,,
+hybrid,intermediate-ca.crt,1887,sha256WithRSAEncryption,Nov 10 22:04:20 2026 GMT,Nov  9 22:04:20 2031 GMT
+hybrid,root-ca.crt,1874,sha512WithRSAEncryption,Nov 10 22:04:19 2026 GMT,Jan 27 22:04:19 2035 GMT
+hybrid,server-fullchain.crt,3814,,,
+hybrid,server.crt,1927,sha256WithRSAEncryption,Dec  3 16:41:32 2026 GMT,Jan  4 16:41:32 2028 GMT
+hybrid,server.csr,1586,,,
+hybrid,server.key,3272,,,
+pq,intermediate-ca.crt,7582,ML-DSA-65,Nov 10 22:02:12 2026 GMT,Nov  9 22:02:12 2031 GMT
+pq,root-ca.crt,7574,ML-DSA-65,Nov 10 22:02:11 2026 GMT,Jan 27 22:02:11 2035 GMT
+pq,server-fullchain.crt,15205,,,
+pq,server.crt,7623,ML-DSA-65,Dec  3 16:41:51 2026 GMT,Jan  4 16:41:51 2028 GMT
+pq,server.csr,7294,,,
+pq,server.key,5604,,,

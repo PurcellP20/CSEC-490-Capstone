@@ -66,7 +66,7 @@ When a new column is added, existing result files are rewritten with the new hea
 
 ## Network emulation
 
-`benchmark --profile` uses `tc netem` (`netem/pq-netem.sh`) with the settings in `profiles.tsv`. **Those values are placeholders; replace them with cited figures before drawing conclusions.** Start the test servers first. It needs `sudo` on this machine and the TLS VM, plus `ethtool` and `systemd-run` on both, and asks for passwords as it goes.
+`benchmark --profile` uses `tc netem` (`netem/pq-netem.sh`) with the settings in `profiles.tsv`. Sources for each profile are cited in `profiles.tsv`; loss rates are marked UNSOURCED there. Start the test servers first. It needs `sudo` on this machine and the TLS VM, plus `ethtool` and `systemd-run` on both, and asks for passwords as it goes.
 
 - Only traffic between this machine and the TLS VM on the test ports is shaped. SSH is not.
 - Both directions are shaped: server-to-client at `down_kbit`, client-to-server at `up_kbit`, each with half the round-trip time and the full loss rate.
